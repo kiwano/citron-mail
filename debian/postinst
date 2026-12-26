@@ -1,0 +1,33 @@
+#!/bin/sh
+# citron-mail postinst: create group citron, the spool, and the state
+# and log directories.  It never creates or reads credentials.
+set -e
+[ "$1" = configure ] || exit 0
+if ! getent passwd protonmail >/dev/null; then
+    echo "citron-mail: create the protonmail user (who runs the bridge)," >&2
+    echo "then run: dpkg --configure -a" >&2
+    exit 1
+fi
+getent group citron >/dev/null || groupadd --system citron
+for u in protonmail claude; do
+    if getent passwd $u >/dev/null; then
+        usermod -aG citron $u
+    fi
+done
+S=/var/spool/citron
+for d in $S $S/in $S/in/tmp $S/in/new $S/in/cur \
+         $S/out $S/out/tmp $S/out/new $S/out/sent $S/out/failed; do
+    install -d -o protonmail -g citron -m 2770 $d
+done
+install -d -o protonmail -g protonmail -m 0700 /var/lib/citron-mail
+install -d -o protonmail -g adm -m 2750 /var/log/citron-mail
+cat <<MSG
+citron-mail: see /usr/share/doc/citron-mail/README.  To finish:
+  1. set address in /etc/citron/mail.conf
+  2. list addresses in /etc/citron/recipients
+  3. put the bridge password in /etc/citron/bridge-password
+     (owner root, group protonmail, mode 0640)
+  4. with the bridge up: sudo -u protonmail /usr/lib/citron/citron-mail cert
+  5. check: sudo /usr/lib/citron/citron-mail check
+Cron (every 5 minutes) stays idle until steps 3 and 4 are done.
+MSG

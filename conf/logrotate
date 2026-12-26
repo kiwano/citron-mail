@@ -1,0 +1,8 @@
+/var/log/citron-mail/*.log {
+    su protonmail adm
+    weekly
+    rotate 6
+    compress
+    missingok
+    notifempty
+}

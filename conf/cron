@@ -1,0 +1,1 @@
+*/5 * * * * protonmail /usr/lib/citron/citron-mail run

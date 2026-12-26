@@ -1,0 +1,11 @@
+balled-manifest 1
+control control debian/control
+control conffiles debian/conffiles
+control postinst debian/postinst
+control postrm debian/postrm
+data 0755 /usr/lib/citron/citron-mail citron-mail
+data 0644 /etc/citron/mail.conf conf/mail.conf
+data 0644 /etc/citron/recipients conf/recipients
+data 0644 /etc/cron.d/citron-mail conf/cron
+data 0644 /etc/logrotate.d/citron-mail conf/logrotate
+data 0644 /usr/share/doc/citron-mail/README README

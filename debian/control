@@ -1,0 +1,13 @@
+Package: citron-mail
+Version: 0.2
+Architecture: all
+Maintainer: Kris Coward <github@melon.org>
+Depends: python3, fetchmail, msmtp, cron | cron-daemon
+Section: mail
+Priority: optional
+Vcs-Git: https://github.com/kiwano/citron-mail.git
+Description: citron@ mail relay between Proton Mail Bridge and Claude
+ Fetches citron@ mail as the protonmail user into a Maildir shared with
+ group citron, and sends the replies Claude queues after checking the
+ sender and the recipient allow-list, so Claude never holds the bridge
+ password.

@@ -1,0 +1,142 @@
+citron-mail
+===========
+
+The mail relay for citron@ (citron.melon.org submissions).  Proton
+Mail Bridge runs as the user protonmail.  citron-mail, also running
+as protonmail, fetches citron@ mail into a Maildir that group citron
+(Claude) can read, and sends the replies Claude queues, after checking
+each one.  Claude never holds the bridge password: it is shared by
+every address on the Proton account.
+
+
+Files
+-----
+
+  /etc/citron/mail.conf          settings (format below)          conffile
+  /etc/citron/recipients         recipient allow-list              conffile
+  /etc/citron/bridge-password    the bridge password            you create
+  /usr/lib/citron/citron-mail    the program
+  /etc/cron.d/citron-mail        runs "citron-mail run" every 5 minutes
+  /etc/logrotate.d/citron-mail   rotates the logs weekly
+  /var/spool/citron/in/          inbound Maildir    protonmail:citron 2770
+  /var/spool/citron/out/new/     Claude queues outbound messages here
+  /var/spool/citron/out/sent/    sent messages
+  /var/spool/citron/out/failed/  rejected or failed messages
+  /var/lib/citron-mail/          state: bridge-cert.pem, fetchids, lock,
+                                 and fetchmailrc/msmtprc while a run is
+                                 in progress          protonmail 0700
+  /var/log/citron-mail/          fetch.log, send.log, msmtp.log, run.log
+                                                   protonmail:adm 2750
+
+Settings and secrets are kept apart.  mail.conf and recipients are
+world-readable, owned by root, and writable by nobody else; Claude may
+read them, so its drafts can use the right From line.  The password
+file is readable by protonmail only.  citron-mail refuses to run if
+any of these ownerships or modes is wrong.
+
+
+mail.conf format
+----------------
+
+ASCII.  The first line is exactly
+
+  citron-mail-config 1
+
+Every other line is blank, a comment whose first character is "#", or
+
+  <key> <value>
+
+the key, exactly one space, and the value, which is the rest of the
+line.  Each key may appear once.  An unknown key, a repeated key or a
+bad value is an error, never ignored.
+
+  key                default     value
+  address            (required)  the citron@ address: mail is fetched
+                                 for it, and From must be it
+  name               (any)       display name From must carry, words
+                                 of A-Z a-z 0-9 . ' - separated by
+                                 single spaces
+  login              address     the bridge login
+  imap_port          1143        the bridge's IMAP port on 127.0.0.1
+  smtp_port          1025        the bridge's SMTP port on 127.0.0.1
+  max_message_bytes  10000000    largest message fetched or sent
+  max_recipients     10          most To and Cc addresses per message
+  max_sent_per_day   20          most messages sent in any 24 hours
+
+The bridge host is always 127.0.0.1: the bridge listens only there.
+The installed /etc/citron/mail.conf is a complete example, with every
+optional key commented out at its default.
+
+
+recipients format
+-----------------
+
+One address per line.  Blank lines and lines starting with "#" are
+ignored, and leading and trailing spaces are dropped.  Case doesn't
+matter.  Every To and Cc address of an outgoing message must be listed.
+
+
+bridge-password format
+----------------------
+
+One line: the bridge password for citron@ (Bridge, citron@ account,
+"Mailbox details"), 8 to 256 characters from A-Z a-z 0-9 + / = _ . -
+A final newline is optional.  It must be owned by root, group
+protonmail, mode 0640, and the group protonmail must hold nobody but
+protonmail.  To create it without the password reaching your shell
+history:
+
+  sudo install -o root -g protonmail -m 0640 /dev/null \
+      /etc/citron/bridge-password
+  sudo nano /etc/citron/bridge-password
+
+Each run writes fetchmailrc and msmtprc into /var/lib/citron-mail
+(mode 0600) from mail.conf and the password, and deletes them when the
+run ends.  There is no other copy.
+
+
+Setting up
+----------
+
+  1. Set address in /etc/citron/mail.conf; set the others if needed.
+  2. List the allowed addresses in /etc/citron/recipients.
+  3. Create /etc/citron/bridge-password as above.
+  4. With the bridge running:
+       sudo -u protonmail /usr/lib/citron/citron-mail cert
+     It saves the certificate the bridge presents and prints its
+     SHA256 fingerprint.  This is trust on first use: any local user
+     can listen on 127.0.0.1:1143 while the bridge is down, so do this
+     with the bridge up, and compare the fingerprint with the bridge's
+     certificate if you can.  To re-pin later, add --replace.
+  5. sudo /usr/lib/citron/citron-mail check
+     It prints the settings, the number of recipients, whether the
+     password file is in order and the pinned fingerprint, but never
+     the password.
+
+Until steps 3 and 4 are done, the cron job exits at once and does
+nothing.  After that, a configuration error is written to run.log and
+to cron's mail every 5 minutes until it is fixed.
+
+
+Sending
+-------
+
+Claude writes a complete message into /var/spool/citron/out/tmp and
+moves it into out/new.  A message is sent only if:
+
+  - its file name is 1 to 200 of A-Z a-z 0-9 . _ , : = -
+  - it is a regular file, at most max_message_bytes
+  - it has exactly one From address, equal to address, and the
+    display name equals name if name is set
+  - it has no Bcc, Sender, Reply-To, Return-Path or Resent-* header
+  - it has 1 to max_recipients To and Cc addresses, all in recipients
+  - fewer than max_sent_per_day messages were sent in the past 24 hours
+
+Messages over the daily cap stay queued.  Others are moved to out/sent
+or out/failed, and send.log gives the reason.
+
+
+Testing
+-------
+
+  python3 -IB -m unittest discover tests

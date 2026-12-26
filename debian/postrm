@@ -1,0 +1,6 @@
+#!/bin/sh
+# citron-mail postrm: on purge, remove the state and log directories.
+# The spool (mail) and /etc/citron/bridge-password are left alone.
+set -e
+[ "$1" = purge ] || exit 0
+rm -rf /var/lib/citron-mail /var/log/citron-mail

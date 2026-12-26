@@ -1,0 +1,498 @@
+#!/usr/bin/python3 -IB
+# citron-mail: the mail relay for citron@ between Proton Mail Bridge and
+# Claude.  This one file is the whole program; README describes the
+# design, the files and the configuration format.
+#
+# Subcommands:
+#   run      cron entry point, as protonmail: fetch mail, then send
+#   deliver  fetchmail's MDA, as protonmail: store one message from
+#            stdin in the inbound Maildir
+#   send     send the messages Claude queued, as protonmail
+#   cert     save the bridge's TLS certificate, as protonmail
+#   check    check the configuration and print a summary, as root or
+#            protonmail
+#
+# Trust: Claude is untrusted here.  It can write to the spool (group
+# citron) and read mail.conf and recipients, but never the bridge
+# password.  Every queued message is checked before it is sent.
+
+import fcntl
+import grp
+import hashlib
+import imaplib
+import mailbox
+import os
+import pwd
+import re
+import ssl
+import stat
+import subprocess
+import sys
+import time
+import email
+import email.policy
+import email.utils
+
+USER = "protonmail"
+CONF = "/etc/citron/mail.conf"
+PASSWORD = "/etc/citron/bridge-password"
+RECIPIENTS = "/etc/citron/recipients"
+STATE = "/var/lib/citron-mail"
+LOGS = "/var/log/citron-mail"
+SPOOL = "/var/spool/citron"
+CERT = STATE + "/bridge-cert.pem"
+SELF = "/usr/lib/citron/citron-mail"
+BRIDGE = "127.0.0.1"
+
+
+class ConfigError(Exception):
+    pass
+
+
+# ---------------------------------------------------------------------
+# Configuration (format: README, "mail.conf")
+
+ADDRESS = r"[A-Za-z0-9._+-]+@[A-Za-z0-9-]+(\.[A-Za-z0-9-]+)+"
+NUMBER = r"[1-9][0-9]{0,8}"
+
+## key: (pattern for the value, default or None if required).
+KEYS = {
+    "address": (ADDRESS, None),
+    "name": (r"[A-Za-z0-9.'-]+( [A-Za-z0-9.'-]+)*", ""),
+    "login": (ADDRESS, ""),
+    "imap_port": (NUMBER, "1143"),
+    "smtp_port": (NUMBER, "1025"),
+    "max_message_bytes": (NUMBER, "10000000"),
+    "max_recipients": (NUMBER, "10"),
+    "max_sent_per_day": (NUMBER, "20"),
+}
+INTEGERS = ("imap_port", "smtp_port", "max_message_bytes",
+            "max_recipients", "max_sent_per_day")
+
+
+def parse_config(text):
+    ## Return {key: value} with defaults filled in; integers as int.
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    if not lines or lines[0] != "citron-mail-config 1":
+        raise ConfigError("mail.conf: the first line must be "
+                          "'citron-mail-config 1'")
+    conf = {}
+    for n, line in enumerate(lines[1:], 2):
+        if line == "" or line.startswith("#"):
+            continue
+        key, sep, value = line.partition(" ")
+        if key not in KEYS:
+            raise ConfigError(f"mail.conf line {n}: unknown key {key!r}")
+        if key in conf:
+            raise ConfigError(f"mail.conf line {n}: {key} repeated")
+        if not sep or not re.fullmatch(KEYS[key][0], value):
+            raise ConfigError(f"mail.conf line {n}: bad value for {key}")
+        conf[key] = value
+    for key, (_, default) in KEYS.items():
+        if key not in conf:
+            if default is None:
+                raise ConfigError(f"mail.conf: {key} is required")
+            conf[key] = default
+    conf["login"] = conf["login"] or conf["address"]
+    for key in INTEGERS:
+        conf[key] = int(conf[key])
+    for key in ("imap_port", "smtp_port"):
+        if conf[key] > 65535:
+            raise ConfigError(f"mail.conf: {key} is not a port")
+    return conf
+
+
+def parse_recipients(text):
+    ## One address per line; blank lines and "#" comments allowed.
+    ## Return the set of addresses, lower-cased.
+    found = set()
+    for n, line in enumerate(text.split("\n"), 1):
+        line = line.strip()
+        if line == "" or line.startswith("#"):
+            continue
+        if not re.fullmatch(ADDRESS, line):
+            raise ConfigError(f"recipients line {n}: not an address")
+        found.add(line.lower())
+    return found
+
+
+## The password is written unquoted into msmtprc and inside double
+## quotes in fetchmailrc, so it may not contain quotes, backslashes,
+## spaces or "#".  Bridge passwords are base64url, so this costs
+## nothing.
+SECRET = r"[A-Za-z0-9+/=_.-]{8,256}"
+
+
+def parse_password(text):
+    if text.endswith("\n"):
+        text = text[:-1]
+    if not re.fullmatch(SECRET, text):
+        raise ConfigError("bridge-password: must be one line of 8 to 256 "
+                          "characters from A-Z a-z 0-9 + / = _ . -")
+    return text
+
+
+def read_text(path, limit=1 << 20):
+    ## Read an ASCII file without following a symlink.  Return it and
+    ## its stat result.
+    try:
+        fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+    except OSError as e:
+        raise ConfigError(f"{path}: {e.strerror}")
+    with os.fdopen(fd, "rb") as f:
+        st = os.fstat(f.fileno())
+        if not stat.S_ISREG(st.st_mode):
+            raise ConfigError(f"{path}: not a regular file")
+        data = f.read(limit + 1)
+    if len(data) > limit:
+        raise ConfigError(f"{path}: too large")
+    try:
+        return data.decode("ascii"), st
+    except UnicodeDecodeError:
+        raise ConfigError(f"{path}: not ASCII")
+
+
+def check_root_owned(path, st):
+    ## Settings files: owned by root, writable by nobody else.
+    if st.st_uid != 0 or st.st_mode & 0o022:
+        raise ConfigError(f"{path}: must be owned by root and not group- "
+                          "or world-writable")
+
+
+def check_secret(path, st, user):
+    ## The password file: owned by root, group user's own group with
+    ## read access at most, nothing for others, and that group holds
+    ## nobody but user.
+    gid = user.pw_gid
+    if st.st_uid != 0 or st.st_gid != gid or st.st_mode & 0o7777 != 0o640:
+        raise ConfigError(f"{path}: must be owner root, group "
+                          f"{grp.getgrgid(gid).gr_name}, mode 0640")
+    others = set(grp.getgrgid(gid).gr_mem) - {user.pw_name}
+    others |= {p.pw_name for p in pwd.getpwall()
+               if p.pw_gid == gid and p.pw_name != user.pw_name}
+    if others:
+        raise ConfigError(f"{path}: its group also holds "
+                          + ", ".join(sorted(others)))
+
+
+def load(need_password):
+    ## Read and check every configuration file.  Without need_password,
+    ## a missing password file gives None instead of an error.
+    try:
+        user = pwd.getpwnam(USER)
+    except KeyError:
+        raise ConfigError(f"there is no user {USER}")
+    text, st = read_text(CONF)
+    check_root_owned(CONF, st)
+    conf = parse_config(text)
+    text, st = read_text(RECIPIENTS)
+    check_root_owned(RECIPIENTS, st)
+    conf["recipients"] = parse_recipients(text)
+    conf["password"] = None
+    if need_password or os.path.lexists(PASSWORD):
+        text, st = read_text(PASSWORD, 4096)
+        check_secret(PASSWORD, st, user)
+        conf["password"] = parse_password(text)
+    return conf
+
+
+# ---------------------------------------------------------------------
+# Small helpers
+
+def log(name, msg):
+    ## Append one line to LOGS/<name>.log.
+    with open(f"{LOGS}/{name}.log", "a") as f:
+        f.write(time.strftime("%Y-%m-%d %H:%M:%S ") + msg + "\n")
+
+
+def require_user():
+    if pwd.getpwuid(os.geteuid()).pw_name != USER:
+        sys.exit(f"citron-mail: run this as {USER}")
+
+
+def write_private(path, text):
+    ## Replace path with text, mode 0600, through a temporary file.
+    tmp = f"{path}.tmp{os.getpid()}"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW,
+                 0o600)
+    with os.fdopen(fd, "w") as f:
+        f.write(text)
+    os.rename(tmp, path)
+
+
+def fingerprint(pem):
+    der = ssl.PEM_cert_to_DER_cert(pem)
+    h = hashlib.sha256(der).hexdigest().upper()
+    return ":".join(h[i:i + 2] for i in range(0, len(h), 2))
+
+
+# ---------------------------------------------------------------------
+# run: the cron entry point
+#
+# Idle (exit 0, no output) until the password file and the bridge
+# certificate exist.  Otherwise write fetchmailrc and msmtprc into
+# STATE from mail.conf and the password, fetch, send, and delete the
+# two files again.  A lock keeps runs from overlapping.
+
+def fetchmailrc(conf):
+    return f"""\
+set no bouncemail
+set no syslog
+poll {BRIDGE} service {conf["imap_port"]} protocol IMAP auth password
+    user "{conf["login"]}" password "{conf["password"]}"
+    folder INBOX
+    sslproto "TLS1.2+"
+    sslcertck sslcertfile "{CERT}"
+    keep
+    no rewrite
+    limit {conf["max_message_bytes"]}
+    mda "{SELF} deliver"
+"""
+
+
+def msmtprc(conf):
+    return f"""\
+account citron
+host {BRIDGE}
+port {conf["smtp_port"]}
+tls on
+tls_starttls on
+tls_trust_file {CERT}
+auth plain
+user {conf["login"]}
+password {conf["password"]}
+from {conf["address"]}
+allow_from_override off
+logfile {LOGS}/msmtp.log
+"""
+
+
+def cmd_run():
+    require_user()
+    os.umask(0o077)
+    if not os.path.lexists(PASSWORD) or not os.path.exists(CERT):
+        return 0
+    try:
+        conf = load(need_password=True)
+    except ConfigError as e:
+        log("run", f"configuration error: {e}")
+        print(f"citron-mail: {e}", file=sys.stderr)
+        return 1
+    lock = open(f"{STATE}/lock", "w")
+    try:
+        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+    except BlockingIOError:
+        return 0
+    rcs = (f"{STATE}/fetchmailrc", f"{STATE}/msmtprc")
+    try:
+        write_private(rcs[0], fetchmailrc(conf))
+        write_private(rcs[1], msmtprc(conf))
+        with open(f"{LOGS}/fetch.log", "a") as out:
+            subprocess.run(["/usr/bin/fetchmail", "-s", "-f", rcs[0],
+                            "--idfile", f"{STATE}/fetchids",
+                            "--pidfile", f"{STATE}/fetchmail.pid"],
+                           stdin=subprocess.DEVNULL, stdout=out,
+                           stderr=out)
+        send(conf, rcs[1])
+    finally:
+        for rc in rcs:
+            if os.path.lexists(rc):
+                os.unlink(rc)
+    return 0
+
+
+# ---------------------------------------------------------------------
+# deliver: fetchmail's MDA
+#
+# Store one message from stdin in SPOOL/in, files mode 0660 so group
+# citron (Claude) can read and move them.
+
+def cmd_deliver():
+    require_user()
+    conf = load(need_password=False)
+    limit = conf["max_message_bytes"]
+    os.umask(0o007)
+    data = sys.stdin.buffer.read(limit + 1)
+    if len(data) > limit:
+        sys.exit("citron-mail deliver: message too large")
+    mailbox.Maildir(f"{SPOOL}/in", factory=None, create=False).add(data)
+    return 0
+
+
+# ---------------------------------------------------------------------
+# send: the outbound queue
+#
+# Claude drops messages in SPOOL/out/new.  Each must have a safe file
+# name, be a regular file within max_message_bytes, have exactly one
+# From, equal to address (and to name, if set), no header that could
+# redirect or hide recipients, and 1 to max_recipients To/Cc addresses,
+# all in recipients.  At most max_sent_per_day messages go out in any
+# 24 hours.  Sent messages move to out/sent, rejected ones to
+# out/failed, and the reason goes to send.log.
+
+NAME = re.compile(r"[A-Za-z0-9._,:=-]{1,200}")
+BANNED = ("bcc", "sender", "reply-to", "resent-from", "resent-to",
+          "resent-cc", "resent-bcc", "resent-sender", "return-path")
+
+
+def check_message(data, conf):
+    ## Return (reason, None) to reject or (None, recipients) to send.
+    if len(data) > conf["max_message_bytes"]:
+        return "too large", None
+    msg = email.message_from_bytes(data, policy=email.policy.compat32)
+    for h in BANNED:
+        if msg.get_all(h):
+            return f"has {h} header", None
+    froms = email.utils.getaddresses(msg.get_all("From", []))
+    if len(froms) != 1 or froms[0][1].lower() != conf["address"].lower():
+        return "From is not " + conf["address"], None
+    if conf["name"] and froms[0][0] != conf["name"]:
+        return "From name is not " + conf["name"], None
+    rcpts = [a.lower() for _, a in email.utils.getaddresses(
+        msg.get_all("To", []) + msg.get_all("Cc", []))]
+    if not rcpts or len(rcpts) > conf["max_recipients"]:
+        return "bad recipient count", None
+    bad = [r for r in rcpts if r not in conf["recipients"]]
+    if bad:
+        return "recipient not allowed: " + ", ".join(bad), None
+    return None, sorted(set(rcpts))
+
+
+def sent_last_day():
+    cutoff = time.time() - 86400
+    with os.scandir(f"{SPOOL}/out/sent") as it:
+        return sum(1 for e in it
+                   if e.stat(follow_symlinks=False).st_mtime > cutoff)
+
+
+def send(conf, rc):
+    out = f"{SPOOL}/out"
+    os.umask(0o007)
+    for name in sorted(os.listdir(f"{out}/new")):
+        src = f"{out}/new/{name}"
+        if not NAME.fullmatch(name):
+            log("send", f"{name!r}: bad file name")
+            os.rename(src, f"{out}/failed/badname-{time.time_ns()}")
+            continue
+        try:
+            fd = os.open(src, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+        except OSError as e:
+            log("send", f"{name}: open failed: {e.strerror}")
+            continue
+        with os.fdopen(fd, "rb") as f:
+            if not stat.S_ISREG(os.fstat(f.fileno()).st_mode):
+                log("send", f"{name}: not a regular file")
+                os.rename(src, f"{out}/failed/{name}")
+                continue
+            data = f.read(conf["max_message_bytes"] + 1)
+        if sent_last_day() >= conf["max_sent_per_day"]:
+            log("send", f"daily cap {conf['max_sent_per_day']} reached; "
+                "leaving the rest queued")
+            return
+        why, rcpts = check_message(data, conf)
+        if why:
+            log("send", f"{name}: rejected: {why}")
+            os.rename(src, f"{out}/failed/{name}")
+            continue
+        r = subprocess.run(["/usr/bin/msmtp", "-C", rc, "-a", "citron",
+                            "--", *rcpts], input=data, capture_output=True)
+        if r.returncode == 0:
+            log("send", f"{name}: sent to {', '.join(rcpts)}")
+            os.rename(src, f"{out}/sent/{name}")
+        else:
+            err = r.stderr.decode("ascii", "replace").strip()
+            log("send", f"{name}: msmtp exit {r.returncode}: {err!r}")
+            os.rename(src, f"{out}/failed/{name}")
+
+
+def cmd_send():
+    ## Send now instead of waiting for cron.
+    require_user()
+    os.umask(0o077)
+    conf = load(need_password=True)
+    rc = f"{STATE}/msmtprc"
+    try:
+        write_private(rc, msmtprc(conf))
+        send(conf, rc)
+    finally:
+        if os.path.lexists(rc):
+            os.unlink(rc)
+    return 0
+
+
+# ---------------------------------------------------------------------
+# cert: pin the bridge's certificate
+#
+# Connect to the bridge's IMAP port, STARTTLS without verification,
+# and save the certificate it presents as CERT.  This is trust on
+# first use: compare the printed fingerprint with the bridge's own
+# certificate before relying on it.  An existing pin is replaced only
+# with --replace.
+
+def cmd_cert(args):
+    require_user()
+    if args not in ([], ["--replace"]):
+        sys.exit("usage: citron-mail cert [--replace]")
+    if os.path.lexists(CERT) and not args:
+        sys.exit(f"citron-mail: {CERT} exists; use --replace to re-pin")
+    conf = load(need_password=False)
+    ctx = ssl.create_default_context()
+    ctx.check_hostname = False
+    ctx.verify_mode = ssl.CERT_NONE
+    with imaplib.IMAP4(BRIDGE, conf["imap_port"], timeout=10) as m:
+        m.starttls(ctx)
+        der = m.sock.getpeercert(binary_form=True)
+    pem = ssl.DER_cert_to_PEM_cert(der)
+    os.umask(0o077)
+    write_private(CERT, pem)
+    print(f"saved {CERT}\nSHA256 fingerprint {fingerprint(pem)}")
+    return 0
+
+
+# ---------------------------------------------------------------------
+# check: report on the configuration without revealing the password
+
+def cmd_check():
+    try:
+        conf = load(need_password=False)
+    except ConfigError as e:
+        print(f"citron-mail: {e}")
+        return 1
+    print(f"address     {conf['address']}")
+    print(f"name        {conf['name'] or '(any)'}")
+    print(f"login       {conf['login']}")
+    print(f"bridge      {BRIDGE} imap {conf['imap_port']} "
+          f"smtp {conf['smtp_port']}")
+    print(f"limits      {conf['max_message_bytes']} bytes, "
+          f"{conf['max_recipients']} recipients, "
+          f"{conf['max_sent_per_day']} per day")
+    print(f"recipients  {len(conf['recipients'])}")
+    print("password    " + ("ok" if conf["password"] else
+                            f"missing: create {PASSWORD}"))
+    try:
+        with open(CERT) as f:
+            print(f"cert        {fingerprint(f.read())}")
+    except FileNotFoundError:
+        print(f"cert        missing: run 'citron-mail cert' as {USER}")
+    except PermissionError:
+        print("cert        (not readable by this user)")
+    return 0
+
+
+def main(argv):
+    cmds = {"run": cmd_run, "deliver": cmd_deliver, "send": cmd_send,
+            "check": cmd_check}
+    if argv and argv[0] == "cert":
+        return cmd_cert(argv[1:])
+    if len(argv) != 1 or argv[0] not in cmds:
+        sys.exit("usage: citron-mail run|deliver|send|cert|check")
+    try:
+        return cmds[argv[0]]()
+    except ConfigError as e:
+        sys.exit(f"citron-mail: {e}")
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))
